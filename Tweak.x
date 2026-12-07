@@ -25,7 +25,7 @@ static double TWNum(NSString *k, double def) {
     return v ? [v doubleValue] : def;
 }
 
-#pragma mark - 诊断（cfprefsd，实测可靠）
+#pragma mark - 诊断
 
 static void TWDiag(NSString *fmt, ...) {
     va_list ap;
@@ -39,15 +39,15 @@ static void TWDiag(NSString *fmt, ...) {
         NSMutableString *all = [NSMutableString stringWithString:
             [prev isKindOfClass:[NSString class]] ? prev : @""];
         [all appendFormat:@"%@ %@\n", [NSDate date].description, msg];
-        if (all.length > 16000) {
-            [all deleteCharactersInRange:NSMakeRange(0, all.length - 14000)];
+        if (all.length > 20000) {
+            [all deleteCharactersInRange:NSMakeRange(0, all.length - 18000)];
         }
         CFPreferencesSetAppValue(CFSTR("log"), (__bridge CFStringRef)all, dom);
         CFPreferencesAppSynchronize(dom);
     } @catch (...) {}
 }
 
-#pragma mark - 协议声明（不用 objc_msgSend 强转）
+#pragma mark - 协议声明
 
 @protocol TWSingleton <NSObject>
 + (id)sharedInstance;
@@ -56,31 +56,12 @@ static void TWDiag(NSString *fmt, ...) {
 @protocol TWLockScreenManager <TWSingleton, NSObject>
 - (BOOL)isUILocked;
 - (BOOL)unlockUIFromSource:(int)s withOptions:(id)o;
-- (BOOL)startUIUnlockFromSource:(int)s withOptions:(id)o;
 - (void)_beginBiometricAuthentication;
-- (void)beginBiometricAuthentication;
 - (void)_showPasscodeView;
-@end
-
-@protocol TWFlashlight <TWSingleton, NSObject>
-- (BOOL)isTorchOn;
-- (BOOL)torchOn;
 @end
 
 @protocol TWMediaController <TWSingleton, NSObject>
 - (BOOL)isPlaying;
-@end
-
-@protocol TWAlarmManager <NSObject>
-+ (id)sharedAlarmManager;
-- (BOOL)hasRingingAlarm;
-- (BOOL)isAlarmRinging;
-@end
-
-@protocol TWNotificationController <TWSingleton, NSObject>
-- (BOOL)hasNotifications;
-- (BOOL)hasVisibleNotifications;
-- (BOOL)isNotificationCenterVisible;
 @end
 
 #pragma mark - 状态
@@ -91,14 +72,12 @@ static long long twLastSrc = -1;
 static int twFails      = 0;
 static BOOL twProbed    = NO;
 
-static BOOL twCapFlashlight = NO;
-static BOOL twCapMedia      = NO;
-static BOOL twCapAlarm      = NO;
-static BOOL twCapNotif      = NO;
+// 手电筒状态由我们自己的 hook 维护（该类没有 sharedInstance）
+static volatile BOOL twTorchOn = NO;
 
-// 运行时确认过的解锁入口，只有签名匹配才置位
+static BOOL twCapMedia       = NO;
 static BOOL twCanUnlockUI    = NO;
-static BOOL twCanStartUnlock = NO;
+static BOOL twTorchHooked    = NO;
 
 static id TWManager(void) {
     Class c = objc_getClass("SBLockScreenManager");
@@ -106,71 +85,42 @@ static id TWManager(void) {
     return [(id<TWSingleton>)c sharedInstance];
 }
 
-#pragma mark - 能力探测（首次识别成功后才跑，绝不在加载期）
+#pragma mark - 视图树扫描（不需要私有类的实例归属）
 
-static void TWProbeCapabilities(void) {
-    @try {
-        Class fc = objc_getClass("SBUIFlashlightController");
-        if (!fc) fc = objc_getClass("SBLockScreenFlashlightController");
-        if (fc) {
-            id<TWFlashlight> m = [(id<TWFlashlight>)fc sharedInstance];
-            twCapFlashlight = (m != nil &&
-                ([m respondsToSelector:@selector(isTorchOn)] || [m respondsToSelector:@selector(torchOn)]));
+static char twLastAlarmView[128] = {0};
+static char twLastNotifView[128] = {0};
+
+static BOOL TWScanView(UIView *v, const char *needle, int depth, char *out, int outsz) {
+    if (!v || depth > 28) return NO;
+    if (v.hidden) return NO;
+    const char *cn = object_getClassName(v);
+    if (cn && strstr(cn, needle)) {
+        if (out && outsz > 0 && out[0] == '\0') {
+            strncpy(out, cn, (size_t)outsz - 1);
+            out[outsz - 1] = '\0';
         }
-        Class mc = objc_getClass("SBMediaController");
-        if (mc) {
-            id<TWMediaController> m = [(id<TWMediaController>)mc sharedInstance];
-            twCapMedia = (m != nil && [m respondsToSelector:@selector(isPlaying)]);
-        }
-        Class ac = objc_getClass("AlarmManager");
-        if (ac) {
-            id m = [(id<TWAlarmManager>)ac sharedAlarmManager];
-            twCapAlarm = (m != nil &&
-                ([m respondsToSelector:@selector(hasRingingAlarm)] || [m respondsToSelector:@selector(isAlarmRinging)]));
-        }
-        Class nc = objc_getClass("SBNotificationCenterController");
-        if (!nc) nc = objc_getClass("SBLockScreenNotificationListController");
-        if (nc) {
-            id<TWNotificationController> m = [(id<TWNotificationController>)nc sharedInstance];
-            twCapNotif = (m != nil &&
-                ([m respondsToSelector:@selector(hasNotifications)] ||
-                 [m respondsToSelector:@selector(hasVisibleNotifications)] ||
-                 [m respondsToSelector:@selector(isNotificationCenterVisible)]));
-        }
-    } @catch (NSException *e) {
-        TWDiag(@"probe exception: %@", e.reason);
+        return YES;
     }
-    // 细分失败原因：类不存在 / 单例取不到 / 方法不存在
-    TWDiag(@"cap flash=%@ (%s=%@ %s=%@)",
-           twCapFlashlight ? @"YES" : @"NO",
-           "SBUIFlashlightController", objc_getClass("SBUIFlashlightController") ? @"cls" : @"MISSING",
-           "SBLockScreenFlashlightController", objc_getClass("SBLockScreenFlashlightController") ? @"cls" : @"MISSING");
-    TWDiag(@"cap media=%@ (SBMediaController=%@)",
-           twCapMedia ? @"YES" : @"NO",
-           objc_getClass("SBMediaController") ? @"cls" : @"MISSING");
-    TWDiag(@"cap alarm=%@ (AlarmManager=%@)",
-           twCapAlarm ? @"YES" : @"NO",
-           objc_getClass("AlarmManager") ? @"cls" : @"MISSING");
-    TWDiag(@"cap notif=%@ (SBNotificationCenterController=%@ SBLockScreenNotificationListController=%@)",
-           twCapNotif ? @"YES" : @"NO",
-           objc_getClass("SBNotificationCenterController") ? @"cls" : @"MISSING",
-           objc_getClass("SBLockScreenNotificationListController") ? @"cls" : @"MISSING");
+    for (UIView *sub in v.subviews) {
+        if (TWScanView(sub, needle, depth + 1, out, outsz)) return YES;
+    }
+    return NO;
+}
+
+static BOOL TWAnyWindowHas(const char *needle, char *out, int outsz) {
+    @try {
+        UIApplication *app = [UIApplication sharedApplication];
+        NSArray *wins = app.windows;
+        for (UIWindow *w in wins) {
+            if (TWScanView(w, needle, 0, out, outsz)) return YES;
+        }
+    } @catch (...) {}
+    return NO;
 }
 
 #pragma mark - 禁用条件
 
-static BOOL TWFlashlightOn(void) {
-    if (!twCapFlashlight) return NO;
-    @try {
-        Class fc = objc_getClass("SBUIFlashlightController");
-        if (!fc) fc = objc_getClass("SBLockScreenFlashlightController");
-        if (!fc) return NO;
-        id<TWFlashlight> m = [(id<TWFlashlight>)fc sharedInstance];
-        if ([m respondsToSelector:@selector(isTorchOn)]) return [m isTorchOn];
-        if ([m respondsToSelector:@selector(torchOn)])   return [m torchOn];
-    } @catch (...) {}
-    return NO;
-}
+static BOOL TWFlashlightOn(void) { return twTorchOn ? YES : NO; }
 
 static BOOL TWMediaPlaying(void) {
     if (!twCapMedia) return NO;
@@ -183,41 +133,58 @@ static BOOL TWMediaPlaying(void) {
     return NO;
 }
 
-static BOOL TWAlarmRinging(void) {
-    if (!twCapAlarm) return NO;
+static BOOL TWAlarmPresent(void) {
     @try {
-        Class ac = objc_getClass("AlarmManager");
-        if (!ac) return NO;
-        id m = [(id<TWAlarmManager>)ac sharedAlarmManager];
-        if ([m respondsToSelector:@selector(hasRingingAlarm)]) return [(id<TWAlarmManager>)m hasRingingAlarm];
-        if ([m respondsToSelector:@selector(isAlarmRinging)])  return [(id<TWAlarmManager>)m isAlarmRinging];
+        if (TWAnyWindowHas("AlarmItem", twLastAlarmView, (int)sizeof(twLastAlarmView))) return YES;
+        if (TWAnyWindowHas("AlarmIcon", twLastAlarmView, (int)sizeof(twLastAlarmView))) return YES;
+        if (TWAnyWindowHas("StatusBarAlarm", twLastAlarmView, (int)sizeof(twLastAlarmView))) return YES;
     } @catch (...) {}
     return NO;
 }
 
 static BOOL TWNotificationsPresent(void) {
-    if (!twCapNotif) return NO;
     @try {
-        Class nc = objc_getClass("SBNotificationCenterController");
-        if (!nc) nc = objc_getClass("SBLockScreenNotificationListController");
-        if (!nc) return NO;
-        id<TWNotificationController> m = [(id<TWNotificationController>)nc sharedInstance];
-        if ([m respondsToSelector:@selector(hasNotifications)])        return [m hasNotifications];
-        if ([m respondsToSelector:@selector(hasVisibleNotifications)]) return [m hasVisibleNotifications];
-        if ([m respondsToSelector:@selector(isNotificationCenterVisible)]) return [m isNotificationCenterVisible];
+        if (TWAnyWindowHas("NCNotificationListCell", twLastNotifView, (int)sizeof(twLastNotifView))) return YES;
+        if (TWAnyWindowHas("NotificationListCell", twLastNotifView, (int)sizeof(twLastNotifView))) return YES;
     } @catch (...) {}
     return NO;
 }
 
 static BOOL TWConditionsOK(void) {
-    if (TWFlag(@"DisableOnNotification", NO) && TWNotificationsPresent()) { TWDiag(@"blocked: notification"); return NO; }
-    if (TWFlag(@"DisableOnFlashlight", NO)   && TWFlashlightOn())         { TWDiag(@"blocked: flashlight");   return NO; }
-    if (TWFlag(@"DisableOnMedia", NO)        && TWMediaPlaying())         { TWDiag(@"blocked: media");        return NO; }
-    if (TWFlag(@"DisableOnAlarm", NO)        && TWAlarmRinging())         { TWDiag(@"blocked: alarm");        return NO; }
+    if (TWFlag(@"DisableOnNotification", NO) && TWNotificationsPresent()) {
+        TWDiag(@"blocked: notification (%s)", twLastNotifView); return NO;
+    }
+    if (TWFlag(@"DisableOnFlashlight", NO) && TWFlashlightOn()) {
+        TWDiag(@"blocked: flashlight"); return NO;
+    }
+    if (TWFlag(@"DisableOnMedia", NO) && TWMediaPlaying()) {
+        TWDiag(@"blocked: media"); return NO;
+    }
+    if (TWFlag(@"DisableOnAlarm", NO) && TWAlarmPresent()) {
+        TWDiag(@"blocked: alarm (%s)", twLastAlarmView); return NO;
+    }
     return YES;
 }
 
-#pragma mark - 解锁动作（只用签名确认过的入口）
+#pragma mark - 能力探测（首次唤醒后主队列）
+
+static void TWProbeCapabilities(void) {
+    @try {
+        Class mc = objc_getClass("SBMediaController");
+        if (mc) {
+            id<TWMediaController> m = [(id<TWMediaController>)mc sharedInstance];
+            twCapMedia = (m != nil && [m respondsToSelector:@selector(isPlaying)]);
+        }
+    } @catch (NSException *e) {
+        TWDiag(@"probe exception: %@", e.reason);
+    }
+    TWDiag(@"cap media=%@ torch=%@ unlock=%@",
+           twCapMedia ? @"YES" : @"NO",
+           twTorchHooked ? @"hook-tracked" : @"NO",
+           twCanUnlockUI ? @"YES" : @"NO");
+}
+
+#pragma mark - 解锁动作
 
 static void TWDoUnlock(void) {
     @try {
@@ -231,9 +198,6 @@ static void TWDoUnlock(void) {
         if (twCanUnlockUI) {
             BOOL r = [m unlockUIFromSource:src withOptions:nil];
             TWDiag(@"unlock via unlockUIFromSource src=%d returned=%d", src, (int)r);
-        } else if (twCanStartUnlock) {
-            BOOL r = [m startUIUnlockFromSource:src withOptions:nil];
-            TWDiag(@"unlock via startUIUnlockFromSource src=%d returned=%d", src, (int)r);
         } else {
             TWDiag(@"unlock SKIP: no verified selector");
         }
@@ -248,12 +212,7 @@ static void TWTriggerBio(void) {
         if (!m) return;
         if ([m respondsToSelector:@selector(_beginBiometricAuthentication)]) {
             [m _beginBiometricAuthentication];
-            TWDiag(@"retry bio _beginBiometricAuthentication");
-        } else if ([m respondsToSelector:@selector(beginBiometricAuthentication)]) {
-            [m beginBiometricAuthentication];
-            TWDiag(@"retry bio beginBiometricAuthentication");
-        } else {
-            TWDiag(@"retry bio: no selector");
+            TWDiag(@"retry bio");
         }
     } @catch (...) {}
 }
@@ -264,9 +223,7 @@ static void TWGoPasscode(void) {
         if (!m) return;
         if ([m respondsToSelector:@selector(_showPasscodeView)]) {
             [m _showPasscodeView];
-            TWDiag(@"passcode _showPasscodeView");
-        } else {
-            TWDiag(@"passcode: no selector");
+            TWDiag(@"passcode shown");
         }
     } @catch (...) {}
 }
@@ -282,21 +239,21 @@ static void TWGoPasscode(void) {
         twProbed = YES;
         dispatch_async(dispatch_get_main_queue(), ^{ TWProbeCapabilities(); });
     }
-    long long tapVal = (long long)TWNum(@"TapWakeSource", 20);   // 实测 20
+    long long tapVal = (long long)TWNum(@"TapWakeSource", 20);
     twTapWake = (tapVal <= 0) ? (source != 3) : (source == tapVal);
     TWDiag(@"wake source=%lld tap=%d", source, (int)twTapWake);
 }
 %end
 %end
 
-#pragma mark - Hook 2: FaceID 事件（event 为 unsigned long long）
+#pragma mark - Hook 2: FaceID 事件
 
 %group TWBioGroup
 %hook SBLockScreenBiometricAuthenticationCoordinator
 - (void)biometricResource:(id)res observeEvent:(unsigned long long)event {
     %orig;
-    unsigned long long matchEvt = (unsigned long long)TWNum(@"MatchEvent", 4);   // 实测 4
-    unsigned long long failEvt  = (unsigned long long)TWNum(@"FailEvent", 0);
+    unsigned long long matchEvt = (unsigned long long)TWNum(@"MatchEvent", 4);
+    unsigned long long failEvt  = (unsigned long long)TWNum(@"FailEvent", 21);
     TWDiag(@"bio event=%llu tap=%d src=%lld", event, (int)twTapWake, twLastSrc);
 
     if (event == matchEvt) {
@@ -307,7 +264,6 @@ static void TWGoPasscode(void) {
             double delay = TWFlag(@"DelayEnabled", YES) ? TWNum(@"Delay", 0.3) : 0.0;
             if (delay < 0) delay = 0;
             if (delay > 7) delay = 7;
-            TWDiag(@"scheduled delay=%.2f", delay);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (twPending) {
@@ -320,17 +276,39 @@ static void TWGoPasscode(void) {
             twTapWake = NO;
         }
     } else if (failEvt > 0 && event == failEvt) {
-        // FailEvent 未实测到（默认 0 = 不参与判定），设成实测值后才启用
         twFails++;
         twPending = NO;
-        if (TWFlag(@"FailToPasscode", NO)) TWGoPasscode();
-        if (TWFlag(@"Retry", NO) && twFails < 3) {
+        if (twTapWake && TWFlag(@"FailToPasscode", NO)) TWGoPasscode();
+        if (twTapWake && TWFlag(@"Retry", NO) && twFails < 3) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (twTapWake) TWTriggerBio();
             });
         }
     }
+}
+%end
+%end
+
+#pragma mark - Hook 3: 手电筒状态跟踪（该类无 sharedInstance，只能自己记）
+
+%group TWTorchGroup
+%hook SBUIFlashlightController
+- (void)turnFlashlightOnForReason:(id)reason {
+    %orig;
+    twTorchOn = YES;
+}
+- (void)turnFlashlightOffForReason:(id)reason {
+    %orig;
+    twTorchOn = NO;
+}
+- (void)setLevel:(unsigned long long)level {
+    %orig;
+    twTorchOn = (level > 0);
+}
+- (void)setFlashlightlevel:(unsigned long long)level {
+    %orig;
+    twTorchOn = (level > 0);
 }
 %end
 %end
@@ -357,9 +335,8 @@ static BOOL MethodShapeMatches(Class cls, SEL sel, unsigned int argc,
 
 static void InstallWakeHook(void) {
     Class cls = objc_getClass("SBBacklightController");
-    SEL sel = sel_registerName("turnOnScreenFullyWithBacklightSource:");
     const char *args[] = { "q" };
-    if (!MethodShapeMatches(cls, sel, 3, "v", args)) {
+    if (!MethodShapeMatches(cls, sel_registerName("turnOnScreenFullyWithBacklightSource:"), 3, "v", args)) {
         TWDiag(@"wake SKIP: signature mismatch");
         return;
     }
@@ -369,9 +346,8 @@ static void InstallWakeHook(void) {
 
 static void InstallBioHook(void) {
     Class cls = objc_getClass("SBLockScreenBiometricAuthenticationCoordinator");
-    SEL sel = sel_registerName("biometricResource:observeEvent:");
     const char *args[] = { "@", "Q" };
-    if (!MethodShapeMatches(cls, sel, 4, "v", args)) {
+    if (!MethodShapeMatches(cls, sel_registerName("biometricResource:observeEvent:"), 4, "v", args)) {
         TWDiag(@"bio SKIP: signature mismatch");
         return;
     }
@@ -379,43 +355,39 @@ static void InstallBioHook(void) {
     TWDiag(@"bio HOOK OK");
 }
 
-// 只读枚举：找出这台设备上真正可用的解锁入口，并核验签名
-static void VerifyUnlockSelectors(void) {
-    Class cls = objc_getClass("SBLockScreenManager");
-    if (!cls) { TWDiag(@"unlock: SBLockScreenManager MISSING"); return; }
-
-    // 实测：unlockUIFromSource:withOptions: = B28@0:8i16@20
-    const char *args[] = { "i", "@" };
-    twCanUnlockUI    = MethodShapeMatches(cls, sel_registerName("unlockUIFromSource:withOptions:"), 4, "B", args);
-    twCanStartUnlock = MethodShapeMatches(cls, sel_registerName("startUIUnlockFromSource:withOptions:"), 4, "B", args);
-    TWDiag(@"unlock sel: unlockUI=%@ startUIUnlock=%@",
-           twCanUnlockUI ? @"OK" : @"no", twCanStartUnlock ? @"OK" : @"no");
-
-    unsigned int mcount = 0;
-    Method *methods = class_copyMethodList(cls, &mcount);
-    NSMutableString *found = [NSMutableString string];
-    for (unsigned int i = 0; i < mcount; i++) {
-        SEL s = method_getName(methods[i]);
-        const char *n = sel_getName(s);
-        if (strstr(n, "nlock") != NULL) {
-            const char *enc = method_getTypeEncoding(methods[i]);
-            [found appendFormat:@" %s[%s]", n, enc ? enc : "?"];
-            if (found.length > 900) break;
-        }
+static void InstallTorchHook(void) {
+    Class cls = objc_getClass("SBUIFlashlightController");
+    const char *aId[] = { "@" };
+    const char *aQ[]  = { "Q" };
+    BOOL hasOn  = MethodShapeMatches(cls, sel_registerName("turnFlashlightOnForReason:"), 3, "v", aId);
+    BOOL hasOff = MethodShapeMatches(cls, sel_registerName("turnFlashlightOffForReason:"), 3, "v", aId);
+    BOOL hasLvl = MethodShapeMatches(cls, sel_registerName("setLevel:"), 3, "v", aQ);
+    if (!hasOn && !hasOff && !hasLvl) {
+        TWDiag(@"torch SKIP: no method matched");
+        return;
     }
-    free(methods);
-    TWDiag(@"unlock methods: %@", found.length ? found : @"(none)");
+    %init(TWTorchGroup, SBUIFlashlightController = cls);
+    twTorchHooked = YES;
+    TWDiag(@"torch HOOK OK on=%d off=%d level=%d", (int)hasOn, (int)hasOff, (int)hasLvl);
+}
+
+static void VerifyUnlockSelector(void) {
+    Class cls = objc_getClass("SBLockScreenManager");
+    if (!cls) { TWDiag(@"unlock: manager class MISSING"); return; }
+    const char *args[] = { "i", "@" };
+    twCanUnlockUI = MethodShapeMatches(cls, sel_registerName("unlockUIFromSource:withOptions:"), 4, "B", args);
+    TWDiag(@"unlock sel unlockUI=%@", twCanUnlockUI ? @"OK" : @"no");
 }
 
 %ctor {
-    // 加载期什么都不做，和探针一样延后到主队列
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            TWDiag(@"init v1.2.0 pid=%d", (int)getpid());
+            TWDiag(@"init v1.3.0 pid=%d", (int)getpid());
             InstallWakeHook();
             InstallBioHook();
-            VerifyUnlockSelectors();
+            InstallTorchHook();
+            VerifyUnlockSelector();
         }
     });
 }
