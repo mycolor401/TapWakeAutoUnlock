@@ -1,8 +1,8 @@
 Package: com.jdev.taptounlock.probe
 Name: TapWakeProbe
-Version: 1.4.0
+Version: 1.5.0
 Architecture: iphoneos-arm64
-Description: Stage 5 - discover flashlight notification alarm classes and methods; keep wake+bio logging for fail events.
+Description: Stage 6 - locate flashlight owner, notification count API, alarm framework, coversheet state. Read-only.
 Maintainer: iOS Developer <dev@example.com>
 Author: iOS Developer <dev@example.com>
 Section: Tweaks
