@@ -1,21 +1,20 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <AudioToolbox/AudioToolbox.h>
-#import <MediaPlayer/MediaPlayer.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
 
 static NSString *const kPrefDomain = @"com.jdev.taptounlock";
 static NSString *const kDiagPath   = @"/var/mobile/Library/Preferences/com.jdev.taptounlock.diag.plist";
+static NSString *const kPrefPath   = @"/var/mobile/Library/Preferences/com.jdev.taptounlock.plist";
 
-#pragma mark - 偏好读取（CFPreferences + 文件兜底，兼容 roothide）
+#pragma mark - 偏好读取
 
 static id TWVal(NSString *key) {
     id v = CFBridgingRelease(CFPreferencesCopyAppValue(
         (__bridge CFStringRef)key, (__bridge CFStringRef)kPrefDomain));
     if (v) return v;
-    NSDictionary *p = [NSDictionary dictionaryWithContentsOfFile:
-        @"/var/mobile/Library/Preferences/com.jdev.taptounlock.plist"];
+    NSDictionary *p = [NSDictionary dictionaryWithContentsOfFile:kPrefPath];
     return p[key];
 }
 static BOOL TWFlag(NSString *k, BOOL def) {
@@ -27,7 +26,7 @@ static double TWNum(NSString *k, double def) {
     return v ? [v doubleValue] : def;
 }
 
-#pragma mark - 诊断日志（syslog + 偏好域，装一次就能抓真实值）
+#pragma mark - 诊断日志
 
 static void TWLog(NSString *fmt, ...) {
     va_list ap;
@@ -44,84 +43,169 @@ static void TWLog(NSString *fmt, ...) {
     } @catch (...) {}
 }
 
-#pragma mark - 私有类声明
+#pragma mark - 私有类协议声明（避免 objc_msgSend 强转在 arm64e SDK 下的歧义）
 
-@interface SBLockScreenManager : NSObject
+@protocol TWSingleton
 + (id)sharedInstance;
+@end
+
+@protocol TWLockScreenManager <TWSingleton>
 - (BOOL)isUILocked;
 - (void)startUIUnlockFromSource:(long long)s withOptions:(id)o;
 - (void)unlockUIFromSource:(long long)s withOptions:(id)o;
 - (void)lockUIFromSource:(long long)s;
+- (void)_beginBiometricAuthentication;
+- (void)beginBiometricAuthentication;
+- (void)_startBiometricAuthentication;
+- (void)_showPasscodeView;
+- (void)showPasscodeView;
 @end
 
-@interface SBBacklightController : NSObject
-+ (id)sharedInstance;
+@protocol TWFlashlight <TWSingleton>
+- (BOOL)isTorchOn;
+- (BOOL)torchOn;
 @end
 
-@interface SBLockScreenBiometricAuthenticationCoordinator : NSObject
+@protocol TWMediaController <TWSingleton>
+- (BOOL)isPlaying;
+@end
+
+@protocol TWAlarmManager
++ (id)sharedAlarmManager;
+- (BOOL)hasRingingAlarm;
+- (BOOL)isAlarmRinging;
+@end
+
+@protocol TWNotificationController <TWSingleton>
+- (BOOL)isNotificationCenterVisible;
+- (BOOL)hasNotifications;
+- (BOOL)hasVisibleNotifications;
 @end
 
 #pragma mark - 状态
 
-static BOOL twTapWake   = NO;   // 本次唤醒是否为轻点唤醒（TapToWake）
+static BOOL twTapWake   = NO;   // 本次唤醒是否为轻点唤醒
 static BOOL twPending   = NO;   // FaceID 成功、等待延时解锁
 static long long twLastSrc = -1;
 static int twFails      = 0;
 
-#pragma mark - 禁用条件检测（全部运行时保护，取不到当作“不禁用”，避免功能全废）
+// 能力探测结果（%ctor 时算一次，写进诊断）
+static BOOL twCapFlashlight = NO;
+static BOOL twCapMedia      = NO;
+static BOOL twCapAlarm      = NO;
+static BOOL twCapNotif      = NO;
+static BOOL twCapUnlock     = NO;
+
+static id TWManager(void) {
+    Class c = objc_getClass("SBLockScreenManager");
+    if (!c) return nil;
+    return [(id<TWSingleton>)c sharedInstance];
+}
+
+#pragma mark - 能力探测
+
+static void TWProbeCapabilities(void) {
+    Class fc = objc_getClass("SBUIFlashlightController");
+    if (!fc) fc = objc_getClass("SBLockScreenFlashlightController");
+    if (fc) {
+        id<TWFlashlight> m = [(id<TWFlashlight>)fc sharedInstance];
+        twCapFlashlight = (m != nil &&
+            ([m respondsToSelector:@selector(isTorchOn)] || [m respondsToSelector:@selector(torchOn)]));
+    }
+
+    Class mc = objc_getClass("SBMediaController");
+    if (mc) {
+        id<TWMediaController> m = [(id<TWMediaController>)mc sharedInstance];
+        twCapMedia = (m != nil && [m respondsToSelector:@selector(isPlaying)]);
+    }
+
+    Class ac = objc_getClass("AlarmManager");
+    if (ac) {
+        id m = [(id<TWAlarmManager>)ac sharedAlarmManager];
+        twCapAlarm = (m != nil &&
+            ([m respondsToSelector:@selector(hasRingingAlarm)] || [m respondsToSelector:@selector(isAlarmRinging)]));
+    }
+
+    Class nc = objc_getClass("SBNotificationCenterController");
+    if (!nc) nc = objc_getClass("SBLockScreenNotificationListController");
+    if (nc) {
+        id<TWNotificationController> m = [(id<TWNotificationController>)nc sharedInstance];
+        twCapNotif = (m != nil &&
+            ([m respondsToSelector:@selector(hasNotifications)] ||
+             [m respondsToSelector:@selector(hasVisibleNotifications)] ||
+             [m respondsToSelector:@selector(isNotificationCenterVisible)]));
+    }
+
+    id mgr = TWManager();
+    twCapUnlock = (mgr != nil &&
+        ([mgr respondsToSelector:@selector(unlockUIFromSource:withOptions:)] ||
+         [mgr respondsToSelector:@selector(startUIUnlockFromSource:withOptions:)]));
+
+    TWLog(@"cap: flash=%@ media=%@ alarm=%@ notif=%@ unlock=%@",
+          twCapFlashlight ? @"YES" : @"NO",
+          twCapMedia      ? @"YES" : @"NO",
+          twCapAlarm      ? @"YES" : @"NO",
+          twCapNotif      ? @"YES" : @"NO",
+          twCapUnlock     ? @"YES" : @"NO");
+}
+
+#pragma mark - 禁用条件检测（取不到就当“不禁用”，避免功能整体失效）
 
 static BOOL TWFlashlightOn(void) {
-    BOOL on = NO;
+    if (!twCapFlashlight) return NO;
     @try {
-        Class c = objc_getClass("SBUIFlashlightController");
-        if (!c) c = objc_getClass("SBLockScreenFlashlightController");
-        id m = [c respondsToSelector:@selector(sharedInstance)] ? [c sharedInstance] : nil;
-        if (m) {
-            if ([m respondsToSelector:@selector(isTorchOn)])
-                on = ((BOOL(*)(id,SEL))objc_msgSend)(m, @selector(isTorchOn));
-            else if ([m respondsToSelector:@selector(torchOn)])
-                on = ((BOOL(*)(id,SEL))objc_msgSend)(m, @selector(torchOn));
-        }
+        Class fc = objc_getClass("SBUIFlashlightController");
+        if (!fc) fc = objc_getClass("SBLockScreenFlashlightController");
+        if (!fc) return NO;
+        id<TWFlashlight> m = [(id<TWFlashlight>)fc sharedInstance];
+        if ([m respondsToSelector:@selector(isTorchOn)])  return [m isTorchOn];
+        if ([m respondsToSelector:@selector(torchOn)])    return [m torchOn];
     } @catch (...) {}
-    return on;
+    return NO;
 }
 
 static BOOL TWMediaPlaying(void) {
-    BOOL p = NO;
+    if (!twCapMedia) return NO;
     @try {
-        MPNowPlayingInfoCenter *c = [MPNowPlayingInfoCenter defaultCenter];
-        p = (c.playbackState == MPNowPlaybackStatePlaying);
+        Class mc = objc_getClass("SBMediaController");
+        if (!mc) return NO;
+        id<TWMediaController> m = [(id<TWMediaController>)mc sharedInstance];
+        if ([m respondsToSelector:@selector(isPlaying)]) return [m isPlaying];
     } @catch (...) {}
-    return p;
+    return NO;
 }
 
 static BOOL TWAlarmRinging(void) {
-    BOOL r = NO;
+    if (!twCapAlarm) return NO;
     @try {
-        Class c = objc_getClass("AlarmManager");
-        id m = [c respondsToSelector:@selector(sharedAlarmManager)] ? [c sharedAlarmManager] : nil;
-        if (m && [m respondsToSelector:@selector(hasRingingAlarm)])
-            r = ((BOOL(*)(id,SEL))objc_msgSend)(m, @selector(hasRingingAlarm));
+        Class ac = objc_getClass("AlarmManager");
+        if (!ac) return NO;
+        id m = [(id<TWAlarmManager>)ac sharedAlarmManager];
+        if ([m respondsToSelector:@selector(hasRingingAlarm)]) return [(id<TWAlarmManager>)m hasRingingAlarm];
+        if ([m respondsToSelector:@selector(isAlarmRinging)])  return [(id<TWAlarmManager>)m isAlarmRinging];
     } @catch (...) {}
-    return r;
+    return NO;
 }
 
 static BOOL TWNotificationsPresent(void) {
-    BOOL n = NO;
+    if (!twCapNotif) return NO;
     @try {
-        Class c = objc_getClass("SBNotificationCenterController");
-        id m = [c respondsToSelector:@selector(sharedInstance)] ? [c sharedInstance] : nil;
-        if (m && [m respondsToSelector:@selector(isNotificationCenterVisible)])
-            n = ((BOOL(*)(id,SEL))objc_msgSend)(m, @selector(isNotificationCenterVisible));
+        Class nc = objc_getClass("SBNotificationCenterController");
+        if (!nc) nc = objc_getClass("SBLockScreenNotificationListController");
+        if (!nc) return NO;
+        id<TWNotificationController> m = [(id<TWNotificationController>)nc sharedInstance];
+        if ([m respondsToSelector:@selector(hasNotifications)])        return [m hasNotifications];
+        if ([m respondsToSelector:@selector(hasVisibleNotifications)]) return [m hasVisibleNotifications];
+        if ([m respondsToSelector:@selector(isNotificationCenterVisible)]) return [m isNotificationCenterVisible];
     } @catch (...) {}
-    return n;
+    return NO;
 }
 
 static BOOL TWConditionsOK(void) {
     if (TWFlag(@"DisableOnNotification", NO) && TWNotificationsPresent()) { TWLog(@"blocked: notification"); return NO; }
-    if (TWFlag(@"DisableOnFlashlight", NO) && TWFlashlightOn())           { TWLog(@"blocked: flashlight"); return NO; }
-    if (TWFlag(@"DisableOnMedia", NO) && TWMediaPlaying())                 { TWLog(@"blocked: media"); return NO; }
-    if (TWFlag(@"DisableOnAlarm", NO) && TWAlarmRinging())                 { TWLog(@"blocked: alarm"); return NO; }
+    if (TWFlag(@"DisableOnFlashlight", NO)   && TWFlashlightOn())         { TWLog(@"blocked: flashlight");   return NO; }
+    if (TWFlag(@"DisableOnMedia", NO)        && TWMediaPlaying())         { TWLog(@"blocked: media");        return NO; }
+    if (TWFlag(@"DisableOnAlarm", NO)        && TWAlarmRinging())         { TWLog(@"blocked: alarm");        return NO; }
     return YES;
 }
 
@@ -129,8 +213,9 @@ static BOOL TWConditionsOK(void) {
 
 static void TWDoUnlock(void) {
     @try {
-        SBLockScreenManager *m = [%c(SBLockScreenManager) sharedInstance];
+        id<TWLockScreenManager> m = (id<TWLockScreenManager>)TWManager();
         if (!m) { TWLog(@"unlock: no manager"); return; }
+
         if ([m respondsToSelector:@selector(isUILocked)] && ![m isUILocked]) {
             TWLog(@"unlock: already unlocked");
             return;
@@ -152,30 +237,35 @@ static void TWDoUnlock(void) {
 
 static void TWTriggerBio(void) {
     @try {
-        SBLockScreenManager *m = [%c(SBLockScreenManager) sharedInstance];
-        NSArray *sels = @[@"_beginBiometricAuthentication", @"beginBiometricAuthentication", @"_startBiometricAuthentication"];
-        for (NSString *s in sels) {
-            SEL sel = NSSelectorFromString(s);
-            if ([m respondsToSelector:sel]) {
-                ((void(*)(id,SEL))objc_msgSend)(m, sel);
-                TWLog(@"retry bio via %@", s);
-                break;
-            }
+        id<TWLockScreenManager> m = (id<TWLockScreenManager>)TWManager();
+        if (!m) return;
+        if ([m respondsToSelector:@selector(_beginBiometricAuthentication)]) {
+            [m _beginBiometricAuthentication];
+            TWLog(@"retry bio via _beginBiometricAuthentication");
+        } else if ([m respondsToSelector:@selector(beginBiometricAuthentication)]) {
+            [m beginBiometricAuthentication];
+            TWLog(@"retry bio via beginBiometricAuthentication");
+        } else if ([m respondsToSelector:@selector(_startBiometricAuthentication)]) {
+            [m _startBiometricAuthentication];
+            TWLog(@"retry bio via _startBiometricAuthentication");
+        } else {
+            TWLog(@"retry bio: no selector");
         }
     } @catch (...) {}
 }
 
 static void TWGoPasscode(void) {
     @try {
-        SBLockScreenManager *m = [%c(SBLockScreenManager) sharedInstance];
-        NSArray *sels = @[@"_showPasscodeView", @"showPasscodeView"];
-        for (NSString *s in sels) {
-            SEL sel = NSSelectorFromString(s);
-            if ([m respondsToSelector:sel]) {
-                ((void(*)(id,SEL))objc_msgSend)(m, sel);
-                TWLog(@"passcode via %@", s);
-                break;
-            }
+        id<TWLockScreenManager> m = (id<TWLockScreenManager>)TWManager();
+        if (!m) return;
+        if ([m respondsToSelector:@selector(_showPasscodeView)]) {
+            [m _showPasscodeView];
+            TWLog(@"passcode via _showPasscodeView");
+        } else if ([m respondsToSelector:@selector(showPasscodeView)]) {
+            [m showPasscodeView];
+            TWLog(@"passcode via showPasscodeView");
+        } else {
+            TWLog(@"passcode: no selector");
         }
     } @catch (...) {}
 }
@@ -187,19 +277,25 @@ static void TWGoPasscode(void) {
     %orig;
     twLastSrc = source;
     long long tapVal = (long long)TWNum(@"TapWakeSource", 7);
-    twTapWake = (source == tapVal);
-    TWLog(@"wake source=%lld tap=%d (expect tap=%lld)", source, twTapWake, tapVal);
+    if (tapVal <= 0) {
+        // 宽松模式：除电源键(3)外都算轻点唤醒
+        twTapWake = (source != 3);
+    } else {
+        twTapWake = (source == tapVal);
+    }
+    TWLog(@"wake source=%lld tap=%d (tapVal=%lld)", source, twTapWake, tapVal);
 }
 %end
 
-#pragma mark - Hook 2: FaceID 事件（只在此处、识别成功后执行解锁）
+#pragma mark - Hook 2: FaceID 事件（只在识别成功后解锁）
 
 %hook SBLockScreenBiometricAuthenticationCoordinator
 - (void)biometricResource:(id)res observeEvent:(long long)event {
     %orig;
     long long matchEvt = (long long)TWNum(@"MatchEvent", 1);
     long long failEvt  = (long long)TWNum(@"FailEvent", 2);
-    TWLog(@"bio event=%lld (match=%lld fail=%lld) tap=%d src=%lld", event, matchEvt, failEvt, twTapWake, twLastSrc);
+    TWLog(@"bio event=%lld (match=%lld fail=%lld) tap=%d src=%lld",
+          event, matchEvt, failEvt, twTapWake, twLastSrc);
 
     if (event == matchEvt) {
         twFails = 0;
@@ -207,6 +303,8 @@ static void TWGoPasscode(void) {
             if (TWFlag(@"Haptic", NO)) AudioServicesPlaySystemSound(kSystemSoundID_Vibrate);
             twPending = YES;
             double delay = TWFlag(@"DelayEnabled", YES) ? TWNum(@"Delay", 0.3) : 0.0;
+            if (delay < 0) delay = 0;
+            if (delay > 7) delay = 7;
             TWLog(@"scheduled unlock delay=%.2f", delay);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
@@ -233,7 +331,7 @@ static void TWGoPasscode(void) {
 }
 %end
 
-#pragma mark - Hook 3: 锁屏时清理状态，防止跨次唤醒残留
+#pragma mark - Hook 3: 锁屏时清理状态
 
 %hook SBLockScreenManager
 - (void)lockUIFromSource:(long long)source {
@@ -247,5 +345,6 @@ static void TWGoPasscode(void) {
 
 %ctor {
     %init;
-    TWLog(@"ctor loaded (roothide build)");
+    TWLog(@"ctor loaded");
+    TWProbeCapabilities();
 }

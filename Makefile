@@ -11,7 +11,7 @@ TWEAK_NAME = TapWakeAutoUnlock
 
 TapWakeAutoUnlock_FILES = Tweak.x
 TapWakeAutoUnlock_CFLAGS = -fobjc-arc -Wno-undeclared-selector -Wno-deprecated-declarations -Wno-objc-method-access
-TapWakeAutoUnlock_FRAMEWORKS = Foundation UIKit AudioToolbox MediaPlayer
+TapWakeAutoUnlock_FRAMEWORKS = Foundation UIKit AudioToolbox
 
 SUBPROJECTS = prefs
 
