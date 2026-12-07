@@ -1,0 +1,98 @@
+name: Probe
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'probe/**'
+      - '.github/workflows/probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos, SDK, ldid
+        run: |
+          brew install dpkg || true
+          brew install ldid || true
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          cp -R /tmp/sdks/iPhoneOS*.sdk "$HOME/theos/sdks/" 2>/dev/null || true
+          for v in 8.4 9.3 10.3 11.2 12.4; do rm -rf "$HOME/theos/sdks/iPhoneOS$v.sdk"; done
+          ls "$HOME/theos/sdks" || true
+
+      - name: Build probe
+        id: build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          SDKVER=""
+          for v in 16.5 16.4 15.6 15.5 14.5 13.7; do
+            if [ -d "$HOME/theos/sdks/iPhoneOS$v.sdk" ]; then SDKVER="$v"; break; fi
+          done
+          echo "SDK detected: [$SDKVER]"
+          test -n "$SDKVER"
+          make -C probe package FINALPACKAGE=1 \
+            THEOS="$HOME/theos" \
+            THEOS_PACKAGE_SCHEME=rootless \
+            ARCHS="arm64 arm64e" \
+            TARGET="iphone:clang:${SDKVER}:15.0" 2>&1 | tee /tmp/probe.log
+          echo "make exit: ${PIPESTATUS[0]}"
+
+      - name: Publish log
+        if: always()
+        run: |
+          mkdir -p out
+          if [ -f /tmp/probe.log ]; then
+            head -80 /tmp/probe.log > out/probe_head.txt
+            tail -120 /tmp/probe.log > out/probe_tail.txt
+          else
+            echo "no log" > out/probe_head.txt
+            echo "no log" > out/probe_tail.txt
+          fi
+
+      - name: Upload log
+        if: always()
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: probe-debug
+          name: probe logs
+          files: out/*.txt
+          fail_on_unmatched_files: false
+
+      - name: Convert to roothide layout
+        if: steps.build.outcome == 'success'
+        run: |
+          set -e
+          cd probe/packages
+          RL=$(ls *_iphoneos-arm64.deb | head -1)
+          echo "rootless: $RL"
+          rm -rf /tmp/rl /tmp/rh
+          dpkg-deb -R "$RL" /tmp/rl
+          mkdir -p /tmp/rh
+          cp -R /tmp/rl/DEBIAN /tmp/rh/
+          cp -R /tmp/rl/var/jb/. /tmp/rh/
+          VER=$(grep '^Version:' /tmp/rh/DEBIAN/control | awk '{print $2}')
+          sed -i '' 's/^Architecture: .*/Architecture: iphoneos-arm64e/' /tmp/rh/DEBIAN/control
+          sed -i '' "s/^Version: .*/Version: ${VER}-roothide/" /tmp/rh/DEBIAN/control
+          dpkg-deb -b /tmp/rh "com.jdev.taptounlock.probe_${VER}-roothide_iphoneos-arm64e.deb"
+          dpkg-deb -c "com.jdev.taptounlock.probe_${VER}-roothide_iphoneos-arm64e.deb"
+          ls -la
+
+      - name: Publish probe release
+        if: steps.build.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: probe
+          name: Probe build
+          files: |
+            probe/packages/com.jdev.taptounlock.probe_*_iphoneos-arm64e.deb
+          fail_on_unmatched_files: false

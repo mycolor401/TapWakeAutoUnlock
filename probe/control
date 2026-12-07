@@ -1,0 +1,9 @@
+Package: com.jdev.taptounlock.probe
+Name: TapWakeProbe
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: 零 hook 探针：只做两件事——注入后写一行日志、3 秒后再写一行。不 hook 任何类，用于验证 roothide 上能否安全加载。
+Maintainer: iOS Developer <dev@example.com>
+Author: iOS Developer <dev@example.com>
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 15.0)
