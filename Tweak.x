@@ -55,8 +55,8 @@ static void TWDiag(NSString *fmt, ...) {
 
 @protocol TWLockScreenManager <TWSingleton, NSObject>
 - (BOOL)isUILocked;
-- (void)startUIUnlockFromSource:(long long)s withOptions:(id)o;
-- (void)unlockUIFromSource:(long long)s withOptions:(id)o;
+- (BOOL)unlockUIFromSource:(int)s withOptions:(id)o;
+- (BOOL)startUIUnlockFromSource:(int)s withOptions:(id)o;
 - (void)_beginBiometricAuthentication;
 - (void)beginBiometricAuthentication;
 - (void)_showPasscodeView;
@@ -140,9 +140,21 @@ static void TWProbeCapabilities(void) {
     } @catch (NSException *e) {
         TWDiag(@"probe exception: %@", e.reason);
     }
-    TWDiag(@"cap flash=%@ media=%@ alarm=%@ notif=%@",
-           twCapFlashlight ? @"YES" : @"NO", twCapMedia ? @"YES" : @"NO",
-           twCapAlarm ? @"YES" : @"NO", twCapNotif ? @"YES" : @"NO");
+    // 细分失败原因：类不存在 / 单例取不到 / 方法不存在
+    TWDiag(@"cap flash=%@ (%s=%@ %s=%@)",
+           twCapFlashlight ? @"YES" : @"NO",
+           "SBUIFlashlightController", objc_getClass("SBUIFlashlightController") ? @"cls" : @"MISSING",
+           "SBLockScreenFlashlightController", objc_getClass("SBLockScreenFlashlightController") ? @"cls" : @"MISSING");
+    TWDiag(@"cap media=%@ (SBMediaController=%@)",
+           twCapMedia ? @"YES" : @"NO",
+           objc_getClass("SBMediaController") ? @"cls" : @"MISSING");
+    TWDiag(@"cap alarm=%@ (AlarmManager=%@)",
+           twCapAlarm ? @"YES" : @"NO",
+           objc_getClass("AlarmManager") ? @"cls" : @"MISSING");
+    TWDiag(@"cap notif=%@ (SBNotificationCenterController=%@ SBLockScreenNotificationListController=%@)",
+           twCapNotif ? @"YES" : @"NO",
+           objc_getClass("SBNotificationCenterController") ? @"cls" : @"MISSING",
+           objc_getClass("SBLockScreenNotificationListController") ? @"cls" : @"MISSING");
 }
 
 #pragma mark - 禁用条件
@@ -215,13 +227,13 @@ static void TWDoUnlock(void) {
             TWDiag(@"unlock: already unlocked");
             return;
         }
-        long long src = (long long)TWNum(@"UnlockSource", 8);
+        int src = (int)TWNum(@"UnlockSource", 8);
         if (twCanUnlockUI) {
-            [m unlockUIFromSource:src withOptions:nil];
-            TWDiag(@"unlock called unlockUIFromSource src=%lld", src);
+            BOOL r = [m unlockUIFromSource:src withOptions:nil];
+            TWDiag(@"unlock via unlockUIFromSource src=%d returned=%d", src, (int)r);
         } else if (twCanStartUnlock) {
-            [m startUIUnlockFromSource:src withOptions:nil];
-            TWDiag(@"unlock called startUIUnlockFromSource src=%lld", src);
+            BOOL r = [m startUIUnlockFromSource:src withOptions:nil];
+            TWDiag(@"unlock via startUIUnlockFromSource src=%d returned=%d", src, (int)r);
         } else {
             TWDiag(@"unlock SKIP: no verified selector");
         }
@@ -372,9 +384,10 @@ static void VerifyUnlockSelectors(void) {
     Class cls = objc_getClass("SBLockScreenManager");
     if (!cls) { TWDiag(@"unlock: SBLockScreenManager MISSING"); return; }
 
-    const char *args[] = { "q", "@" };
-    twCanUnlockUI    = MethodShapeMatches(cls, sel_registerName("unlockUIFromSource:withOptions:"), 4, "v", args);
-    twCanStartUnlock = MethodShapeMatches(cls, sel_registerName("startUIUnlockFromSource:withOptions:"), 4, "v", args);
+    // 实测：unlockUIFromSource:withOptions: = B28@0:8i16@20
+    const char *args[] = { "i", "@" };
+    twCanUnlockUI    = MethodShapeMatches(cls, sel_registerName("unlockUIFromSource:withOptions:"), 4, "B", args);
+    twCanStartUnlock = MethodShapeMatches(cls, sel_registerName("startUIUnlockFromSource:withOptions:"), 4, "B", args);
     TWDiag(@"unlock sel: unlockUI=%@ startUIUnlock=%@",
            twCanUnlockUI ? @"OK" : @"no", twCanStartUnlock ? @"OK" : @"no");
 
@@ -399,7 +412,7 @@ static void VerifyUnlockSelectors(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            TWDiag(@"init v1.1.0 pid=%d", (int)getpid());
+            TWDiag(@"init v1.2.0 pid=%d", (int)getpid());
             InstallWakeHook();
             InstallBioHook();
             VerifyUnlockSelectors();
