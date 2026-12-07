@@ -272,7 +272,7 @@ static void TWGoPasscode(void) {
     }
     long long tapVal = (long long)TWNum(@"TapWakeSource", 20);   // 实测 20
     twTapWake = (tapVal <= 0) ? (source != 3) : (source == tapVal);
-    TWDiag(@"wake source=%lld tap=%d", source, twTapWake);
+    TWDiag(@"wake source=%lld tap=%d", source, (int)twTapWake);
 }
 %end
 %end
@@ -285,7 +285,7 @@ static void TWGoPasscode(void) {
     %orig;
     unsigned long long matchEvt = (unsigned long long)TWNum(@"MatchEvent", 4);   // 实测 4
     unsigned long long failEvt  = (unsigned long long)TWNum(@"FailEvent", 0);
-    TWDiag(@"bio event=%llu tap=%d src=%lld", event, twTapWake, twLastSrc);
+    TWDiag(@"bio event=%llu tap=%d src=%lld", event, (int)twTapWake, twLastSrc);
 
     if (event == matchEvt) {
         twFails = 0;
@@ -386,7 +386,7 @@ static void VerifyUnlockSelectors(void) {
         const char *n = sel_getName(s);
         if (strstr(n, "nlock") != NULL) {
             const char *enc = method_getTypeEncoding(methods[i]);
-            [found appendFormat:"%s[%s] ", n, enc ? enc : "?"];
+            [found appendFormat:@" %s[%s]", n, enc ? enc : "?"];
             if (found.length > 900) break;
         }
     }
