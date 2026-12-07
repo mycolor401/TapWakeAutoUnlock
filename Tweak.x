@@ -45,11 +45,11 @@ static void TWLog(NSString *fmt, ...) {
 
 #pragma mark - 私有类协议声明（避免 objc_msgSend 强转在 arm64e SDK 下的歧义）
 
-@protocol TWSingleton
+@protocol TWSingleton <NSObject>
 + (id)sharedInstance;
 @end
 
-@protocol TWLockScreenManager <TWSingleton>
+@protocol TWLockScreenManager <TWSingleton, NSObject>
 - (BOOL)isUILocked;
 - (void)startUIUnlockFromSource:(long long)s withOptions:(id)o;
 - (void)unlockUIFromSource:(long long)s withOptions:(id)o;
@@ -61,22 +61,22 @@ static void TWLog(NSString *fmt, ...) {
 - (void)showPasscodeView;
 @end
 
-@protocol TWFlashlight <TWSingleton>
+@protocol TWFlashlight <TWSingleton, NSObject>
 - (BOOL)isTorchOn;
 - (BOOL)torchOn;
 @end
 
-@protocol TWMediaController <TWSingleton>
+@protocol TWMediaController <TWSingleton, NSObject>
 - (BOOL)isPlaying;
 @end
 
-@protocol TWAlarmManager
+@protocol TWAlarmManager <NSObject>
 + (id)sharedAlarmManager;
 - (BOOL)hasRingingAlarm;
 - (BOOL)isAlarmRinging;
 @end
 
-@protocol TWNotificationController <TWSingleton>
+@protocol TWNotificationController <TWSingleton, NSObject>
 - (BOOL)isNotificationCenterVisible;
 - (BOOL)hasNotifications;
 - (BOOL)hasVisibleNotifications;
