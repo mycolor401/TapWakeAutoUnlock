@@ -378,16 +378,15 @@ static void VerifyUnlockSelectors(void) {
     TWDiag(@"unlock sel: unlockUI=%@ startUIUnlock=%@",
            twCanUnlockUI ? @"OK" : @"no", twCanStartUnlock ? @"OK" : @"no");
 
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(cls, &count);
+    unsigned int mcount = 0;
+    Method *methods = class_copyMethodList(cls, &mcount);
     NSMutableString *found = [NSMutableString string];
-    for (unsigned int i = 0; i < count; i++) {
+    for (unsigned int i = 0; i < mcount; i++) {
         SEL s = method_getName(methods[i]);
         const char *n = sel_getName(s);
         if (strstr(n, "nlock") != NULL) {
-            char *enc = method_copyReturnType(methods[i]);
-            [found appendFormat:@"%s/%s ", n, enc ?: @"?"];
-            free(enc);
+            const char *enc = method_getTypeEncoding(methods[i]);
+            [found appendFormat:"%s[%s] ", n, enc ? enc : "?"];
             if (found.length > 900) break;
         }
     }
