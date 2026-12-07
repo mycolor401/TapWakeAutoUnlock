@@ -1,0 +1,9 @@
+Package: com.jdev.taptounlock
+Name: TapWakeAutoUnlock
+Version: 1.0.0
+Architecture: iphoneos-arm64
+Description: Tap-to-wake 后 FaceID 识别成功自动解锁进入桌面，电源键唤醒不自动解锁。支持振动/延时/多条件禁用。
+Maintainer: iOS Developer <dev@example.com>
+Author: iOS Developer <dev@example.com>
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 15.0)
