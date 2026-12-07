@@ -3,6 +3,13 @@ name: Build
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'Tweak.x'
+      - 'Makefile'
+      - 'control'
+      - 'TapWakeAutoUnlock.plist'
+      - 'prefs/**'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
