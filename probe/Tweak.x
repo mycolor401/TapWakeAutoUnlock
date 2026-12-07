@@ -4,11 +4,19 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 
 static NSString *const kDiagDomain = @"com.jdev.taptounlock.probe.diag";
 static long long gLastWakeSource = -1;
 
-// Main-queue only. Same helper stage 1-3 proved safe on this device.
+@protocol TWSharedSingleton <NSObject>
++ (id)sharedInstance;
+@end
+
+@protocol TWAlarmSingleton <NSObject>
++ (id)sharedAlarmManager;
+@end
+
 static void PDiag(NSString *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -21,15 +29,15 @@ static void PDiag(NSString *fmt, ...) {
         NSMutableString *all = [NSMutableString stringWithString:
             [prev isKindOfClass:[NSString class]] ? prev : @""];
         [all appendFormat:@"%@ %@\n", [NSDate date].description, msg];
-        if (all.length > 14000) {
-            [all deleteCharactersInRange:NSMakeRange(0, all.length - 12000)];
+        if (all.length > 26000) {
+            [all deleteCharactersInRange:NSMakeRange(0, all.length - 24000)];
         }
         CFPreferencesSetAppValue(CFSTR("log"), (__bridge CFStringRef)all, dom);
         CFPreferencesAppSynchronize(dom);
     } @catch (...) {}
 }
 
-#pragma mark - Wake hook (signature verified on device: v24@0:8q16)
+#pragma mark - 保留已验证的 wake / bio 记录（抓失败序列用）
 
 %group WakeOnly
 %hook SBBacklightController
@@ -42,8 +50,6 @@ static void PDiag(NSString *fmt, ...) {
 }
 %end
 %end
-
-#pragma mark - FaceID observer, event = unsigned long long (device type "Q")
 
 %group BioU64
 %hook SBLockScreenBiometricAuthenticationCoordinator
@@ -58,101 +64,122 @@ static void PDiag(NSString *fmt, ...) {
 %end
 %end
 
-#pragma mark - Fallback variants (only installed if the device reports those types)
+#pragma mark - 发现工具
 
-%group BioS64
-%hook SBLockScreenBiometricAuthenticationCoordinator
-- (void)biometricResource:(id)res observeEvent:(long long)event {
-    %orig;
-    long long ev = event;
-    long long ws = gLastWakeSource;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        PDiag(@"bio event=%lld wakeSource=%lld", (long long)ev, ws);
-    });
-}
-%end
-%end
-
-%group BioI32
-%hook SBLockScreenBiometricAuthenticationCoordinator
-- (void)biometricResource:(id)res observeEvent:(int)event {
-    %orig;
-    int ev = event;
-    long long ws = gLastWakeSource;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        PDiag(@"bio event=%d wakeSource=%lld", ev, ws);
-    });
-}
-%end
-%end
-
-#pragma mark - Verify then install
-
-static void InstallWakeHook(void) {
-    Class cls = objc_getClass("SBBacklightController");
-    SEL sel = sel_registerName("turnOnScreenFullyWithBacklightSource:");
-    Method m = cls ? class_getInstanceMethod(cls, sel) : NULL;
-    if (!m) { PDiag(@"wake SKIP: method missing"); return; }
-
-    unsigned int argc = method_getNumberOfArguments(m);
-    char *r  = method_copyReturnType(m);
-    char *a2 = argc > 2 ? method_copyArgumentType(m, 2) : NULL;
-    BOOL ok = r && a2 && argc == 3 && strcmp(r, "v") == 0 && strcmp(a2, "q") == 0;
-    free(r); free(a2);
-
-    if (!ok) { PDiag(@"wake SKIP: signature changed"); return; }
-    %init(WakeOnly, SBBacklightController = cls);
-    PDiag(@"wake INSTALLED (tap=20 power=3)");
-}
-
-static void InstallBioHook(void) {
-    Class cls = objc_getClass("SBLockScreenBiometricAuthenticationCoordinator");
-    SEL sel = sel_registerName("biometricResource:observeEvent:");
-    if (!cls) { PDiag(@"bio SKIP: class missing"); return; }
-
-    Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { PDiag(@"bio SKIP: selector missing"); return; }
-
-    unsigned int argc = method_getNumberOfArguments(m);
-    char *r  = method_copyReturnType(m);
-    char *a0 = argc > 0 ? method_copyArgumentType(m, 0) : NULL;
-    char *a1 = argc > 1 ? method_copyArgumentType(m, 1) : NULL;
-    char *a2 = argc > 2 ? method_copyArgumentType(m, 2) : NULL;
-    char *a3 = argc > 3 ? method_copyArgumentType(m, 3) : NULL;
-
-    PDiag(@"bio enc=%s argc=%u ret=%s self=%s cmd=%s res=%s event=%s",
-          method_getTypeEncoding(m) ?: "", argc, r ?: "?", a0 ?: "?",
-          a1 ?: "?", a2 ?: "?", a3 ?: "?");
-
-    BOOL shapeOK = r && a0 && a1 && a2 && a3 && argc == 4
-        && strcmp(r, "v") == 0 && strcmp(a0, "@") == 0
-        && strcmp(a1, ":") == 0 && strcmp(a2, "@") == 0;
-
-    if (!shapeOK) {
-        PDiag(@"bio SKIP: unexpected shape");
-    } else if (strcmp(a3, "Q") == 0) {
-        %init(BioU64, SBLockScreenBiometricAuthenticationCoordinator = cls);
-        PDiag(@"bio INSTALLED (event=Q) log-only, no unlock");
-    } else if (strcmp(a3, "q") == 0) {
-        %init(BioS64, SBLockScreenBiometricAuthenticationCoordinator = cls);
-        PDiag(@"bio INSTALLED (event=q) log-only, no unlock");
-    } else if (strcmp(a3, "i") == 0) {
-        %init(BioI32, SBLockScreenBiometricAuthenticationCoordinator = cls);
-        PDiag(@"bio INSTALLED (event=i) log-only, no unlock");
-    } else {
-        PDiag(@"bio SKIP: event type=%s", a3);
+// 实例方法列表（按名字子串过滤），limit 控制长度
+static void DumpInstanceMethods(Class cls, const char *tag, const char *const *needles, int limit) {
+    if (!cls) { PDiag(@"%s: CLASS MISSING", tag); return; }
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(cls, &n);
+    NSMutableString *s = [NSMutableString string];
+    int shown = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        const char *nm = sel_getName(method_getName(ms[i]));
+        BOOL hit = NO;
+        if (!needles) {
+            hit = YES;
+        } else {
+            for (int k = 0; needles[k]; k++) {
+                if (strstr(nm, needles[k])) { hit = YES; break; }
+            }
+        }
+        if (!hit) continue;
+        [s appendFormat:@" %s[%s]", nm, method_getTypeEncoding(ms[i]) ?: "?"];
+        if (++shown >= limit || s.length > 1500) break;
     }
+    free(ms);
+    PDiag(@"%s n=%u hit=%u:%@", tag, n, shown, s.length ? s : @" (none)");
+}
 
-    free(r); free(a0); free(a1); free(a2); free(a3);
+static void FindClasses(const char *needle, const char *tag, int limit) {
+    int total = 0;
+    Class *list = objc_copyClassList(&total);
+    NSMutableString *s = [NSMutableString string];
+    int shown = 0;
+    if (list) {
+        for (int i = 0; i < total && shown < limit; i++) {
+            const char *nm = class_getName(list[i]);
+            if (nm && strstr(nm, needle)) {
+                [s appendFormat:@" %s", nm];
+                shown++;
+                if (s.length > 1200) break;
+            }
+        }
+        free(list);
+    }
+    PDiag(@"find[%s] %s:%@", tag, needle, s.length ? s : @" (none)");
+}
+
+#pragma mark - 手电筒
+
+static void DiscoverFlashlight(void) {
+    Class fc = objc_getClass("SBUIFlashlightController");
+    PDiag(@"flashlight SBUIFlashlightController=%@", fc ? @"EXISTS" : @"MISSING");
+    if (fc) {
+        int hasShared = class_respondsToSelector(fc, sel_registerName("sharedInstance"));
+        PDiag(@"flashlight +sharedInstance=%d", hasShared);
+        if (hasShared) {
+            id inst = [(id<TWSharedSingleton>)fc sharedInstance];
+            PDiag(@"flashlight instance=%@", inst ? @"OK" : @"nil");
+            if (inst) {
+                const char *needles[] = { "orch", "sOn", "ailable", "sOff", "Mode", NULL };
+                DumpInstanceMethods(object_getClass(inst), "flashlight inst", needles, 30);
+            }
+        }
+        DumpInstanceMethods(fc, "flashlight class", NULL, 40);
+    }
+    FindClasses("Flashlight", "flashlight", 15);
+}
+
+#pragma mark - 通知
+
+static void DiscoverNotification(void) {
+    FindClasses("NotificationCenter", "notif", 20);
+    FindClasses("NotificationList", "notif", 20);
+    FindClasses("NCNotificationStore", "notif", 10);
+    FindClasses("CoverSheet", "coversheet", 25);
+}
+
+#pragma mark - 闹钟（框架未加载时先 dlopen）
+
+static void DiscoverAlarm(void) {
+    PDiag(@"alarm pre-dlopen AlarmManager=%@",
+          objc_getClass("AlarmManager") ? @"EXISTS" : @"MISSING");
+    void *h = dlopen("/System/Library/PrivateFrameworks/MobileTimer.framework/MobileTimer", RTLD_LAZY);
+    PDiag(@"alarm dlopen MobileTimer=%@", h ? @"OK" : @"FAIL");
+    Class ac = objc_getClass("AlarmManager");
+    PDiag(@"alarm post-dlopen AlarmManager=%@", ac ? @"EXISTS" : @"MISSING");
+    if (ac) {
+        int has = class_respondsToSelector(ac, sel_registerName("sharedAlarmManager"));
+        PDiag(@"alarm +sharedAlarmManager=%d", has);
+        if (has) {
+            id inst = [(id<TWAlarmSingleton>)ac sharedAlarmManager];
+            PDiag(@"alarm instance=%@", inst ? @"OK" : @"nil");
+            if (inst) {
+                const char *needles[] = { "inging", "ctive", "larm", "nooz", "leep", NULL };
+                DumpInstanceMethods(object_getClass(inst), "alarm inst", needles, 30);
+            }
+        }
+    }
+    FindClasses("Alarm", "alarm", 20);
 }
 
 %ctor {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            PDiag(@"stage4 v1.3.0 alive pid=%d uid=%d", (int)getpid(), (int)getuid());
-            InstallWakeHook();
-            InstallBioHook();
+            PDiag(@"stage5 v1.4.0 alive pid=%d", (int)getpid());
+
+            Class wc = objc_getClass("SBBacklightController");
+            if (wc) %init(WakeOnly, SBBacklightController = wc);
+            Class bc = objc_getClass("SBLockScreenBiometricAuthenticationCoordinator");
+            if (bc) %init(BioU64, SBLockScreenBiometricAuthenticationCoordinator = bc);
+            PDiag(@"stage5 hooks installed");
+
+            DiscoverFlashlight();
+            DiscoverNotification();
+            DiscoverAlarm();
+            PDiag(@"stage5 discovery done");
         }
     });
 }

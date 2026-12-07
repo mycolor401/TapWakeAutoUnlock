@@ -1,8 +1,8 @@
 Package: com.jdev.taptounlock.probe
 Name: TapWakeProbe
-Version: 1.3.0
+Version: 1.4.0
 Architecture: iphoneos-arm64
-Description: Stage 4 - install biometric observer hook with the device-reported unsigned long long ABI. Log-only, no unlock.
+Description: Stage 5 - discover flashlight notification alarm classes and methods; keep wake+bio logging for fail events.
 Maintainer: iOS Developer <dev@example.com>
 Author: iOS Developer <dev@example.com>
 Section: Tweaks
