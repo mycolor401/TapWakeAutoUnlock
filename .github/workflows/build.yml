@@ -190,48 +190,6 @@ jobs:
           done
           gh release view latest --json assets -q '.assets[].name' 2>/dev/null || true
 
-      - name: Purge obsolete probe and debug releases
-        if: steps.build.outcome == 'success'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for tag in probe probe-debug debug; do
-            id=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-                   "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
-                 | grep -m1 '"id"' | tr -dc '0-9')
-            if [ -n "$id" ]; then
-              echo "delete release $tag (id=$id)"
-              curl -sS -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
-                   "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id" \
-                   -o /dev/null -w 'release http=%{http_code}\n'
-            else
-              echo "no release for tag $tag"
-            fi
-            curl -sS -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
-                 "https://api.github.com/repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" \
-                 -o /dev/null -w "tag $tag http=%{http_code}\n"
-          done
-
-      - name: One-time repo cleanup (remove obsolete probe project)
-        if: steps.build.outcome == 'success'
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ ! -d probe ]; then echo "probe/ already gone, nothing to clean"; exit 0; fi
-          for p in .github/workflows/probe.yml probe/Tweak.x probe/Makefile probe/control probe/TapWakeProbe.plist; do
-            sha=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
-                    "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/$p?ref=main" \
-                  | grep -m1 '"sha"' | sed 's/.*: *"\([^"]*\)".*/\1/')
-            if [ -z "$sha" ]; then echo "already gone: $p"; continue; fi
-            curl -sS -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
-                 -H "Content-Type: application/json" \
-                 -d "{\"message\":\"chore: remove obsolete probe file\",\"sha\":\"$sha\",\"branch\":\"main\"}" \
-                 "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/$p" \
-                 -o /dev/null -w "deleted $p http=%{http_code}\n"
-          done
-
       - name: Upload artifact
         if: steps.build.outcome == 'success'
         uses: actions/upload-artifact@v4
