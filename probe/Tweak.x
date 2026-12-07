@@ -92,12 +92,12 @@ static void DumpInstanceMethods(Class cls, const char *tag, const char *const *n
 }
 
 static void FindClasses(const char *needle, const char *tag, int limit) {
-    int total = 0;
+    unsigned int total = 0;
     Class *list = objc_copyClassList(&total);
     NSMutableString *s = [NSMutableString string];
     int shown = 0;
     if (list) {
-        for (int i = 0; i < total && shown < limit; i++) {
+        for (unsigned int i = 0; i < total && shown < limit; i++) {
             const char *nm = class_getName(list[i]);
             if (nm && strstr(nm, needle)) {
                 [s appendFormat:@" %s", nm];
