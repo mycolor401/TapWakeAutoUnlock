@@ -8,6 +8,11 @@ on:
 permissions:
   contents: write
 
+# 多次连续 push 时串行跑，避免并发写同一个 latest Release 互相覆盖
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: macos-latest
@@ -27,33 +32,73 @@ jobs:
           echo "ldid: $(which ldid || echo none)"
           echo "dpkg-deb: $(which dpkg-deb || echo none)"
 
-      - name: Generate prefs icon
+      - name: Generate prefs icons
         run: |
           mkdir -p prefs/Resources
           python3 - <<'PY'
           import zlib, struct
+
+          BASE = 58.0
+
           def make(size, path):
               S = size
+              R = max(2, int(round(11 * size / BASE)))
+              sc = size / BASE
+
               def rgba(x, y):
-                  cx, cy = S/2.0, S/2.0
-                  r = S*0.22
-                  if (x-cx)**2 + (y-cy)**2 > r*r: return (0,0,0,0)
-                  return (int(20+40*y/S), int(120+60*y/S), 255, 255)
-              img = [[rgba(x,y) for x in range(S)] for y in range(S)]
+                  dx = dy = 0
+                  if x < R and y < R:
+                      dx, dy = R - x, R - y
+                  elif x >= S - R and y < R:
+                      dx, dy = x - (S - R - 1), R - y
+                  elif x < R and y >= S - R:
+                      dx, dy = R - x, y - (S - R - 1)
+                  elif x >= S - R and y >= S - R:
+                      dx, dy = x - (S - R - 1), y - (S - R - 1)
+                  if dx * dx + dy * dy > R * R:
+                      return (0, 0, 0, 0)
+                  t = y / (S - 1.0)
+                  return (int(14 + 46 * t), int(120 + 90 * t), int(255 - 10 * t), 255)
+
+              img = [[rgba(x, y) for x in range(S)] for y in range(S)]
+
+              # 中间画一个锁形，表示解锁
+              def put(x, y, a):
+                  if 0 <= x < S and 0 <= y < S and img[y][x][3] != 0:
+                      img[y][x] = (255, 255, 255, a)
+
+              body_top = int(round(26 * sc)); body_bot = int(round(46 * sc))
+              body_l = int(round(18 * sc));  body_r = int(round(40 * sc))
+              for y in range(body_top, body_bot):
+                  for x in range(body_l, body_r):
+                      put(x, y, 235)
+              arc_cy = int(round(26 * sc)); arc_r = int(round(11 * sc))
+              cx = int(round(29 * sc))
+              for y in range(arc_cy - arc_r - 1, arc_cy):
+                  for x in range(cx - arc_r - 1, cx + arc_r + 1):
+                      d2 = (x - cx) ** 2 + (y - arc_cy) ** 2
+                      if (arc_r - 3) ** 2 < d2 < (arc_r + 1) ** 2 and y < arc_cy:
+                          put(x, y, 235)
+
               raw = b''
               for y in range(S):
                   raw += b'\x00'
-                  for x in range(S): raw += bytes(img[y][x])
-              def chunk(t,d):
-                  return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+                  for x in range(S):
+                      raw += bytes(img[y][x])
+
+              def chunk(t, d):
+                  return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+
               png = b'\x89PNG\r\n\x1a\n'
-              png += chunk(b'IHDR', struct.pack('>IIBBBBB', S,S,8,6,0,0,0))
-              png += chunk(b'IDAT', zlib.compress(raw,9))
+              png += chunk(b'IHDR', struct.pack('>IIBBBBB', S, S, 8, 6, 0, 0, 0))
+              png += chunk(b'IDAT', zlib.compress(raw, 9))
               png += chunk(b'IEND', b'')
-              open(path,'wb').write(png)
-          make(29,'prefs/Resources/icon.png')
-          make(58,'prefs/Resources/icon@2x.png')
-          make(87,'prefs/Resources/icon@3x.png')
+              open(path, 'wb').write(png)
+              print(path, size, len(png))
+
+          make(29, 'prefs/Resources/icon.png')
+          make(58, 'prefs/Resources/icon@2x.png')
+          make(87, 'prefs/Resources/icon@3x.png')
           PY
           ls -la prefs/Resources/
 
@@ -75,8 +120,9 @@ jobs:
             TARGET="iphone:clang:${SDKVER}:15.0" 2>&1 | tee /tmp/build.log
           echo "make exit code: ${PIPESTATUS[0]}"
 
-      - name: Publish build log
-        if: always()
+      - name: Publish build log (only on failure)
+        if: failure()
+        continue-on-error: true
         run: |
           mkdir -p out
           if [ -f /tmp/build.log ]; then
@@ -84,11 +130,11 @@ jobs:
             tail -160 /tmp/build.log > out/build_tail.txt
           else
             echo "no build log" > out/build_head.txt
+            echo "no build log" > out/build_tail.txt
           fi
-          wc -l out/*.txt
 
-      - name: Upload log to release
-        if: always()
+      - name: Upload log to release (only on failure)
+        if: failure()
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
@@ -126,11 +172,39 @@ jobs:
           echo "current version: $VER"
           gh release view latest --json assets -q '.assets[].name' 2>/dev/null | while read -r name; do
             case "$name" in
-              "com.jdev.taptounlock_${VER}"*) echo "keep: $name" ;;
-              *) echo "delete: $name"; gh release delete-asset latest "$name" -y >/dev/null 2>&1 || true ;;
+              "com.jdev.taptounlock_${VER}"*)
+                echo "keep: $name"
+                ;;
+              *)
+                echo "delete: $name"
+                gh release delete-asset latest "$name" -y >/dev/null 2>&1 || true
+                ;;
             esac
           done
           gh release view latest --json assets -q '.assets[].name' 2>/dev/null || true
+
+      - name: Purge obsolete probe and debug releases
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for tag in probe probe-debug debug; do
+            id=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+                   "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$tag" \
+                 | grep -m1 '"id"' | tr -dc '0-9')
+            if [ -n "$id" ]; then
+              echo "delete release $tag (id=$id)"
+              curl -sS -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+                   "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id" \
+                   -o /dev/null -w 'release http=%{http_code}\n'
+            else
+              echo "no release for tag $tag"
+            fi
+            curl -sS -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+                 "https://api.github.com/repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" \
+                 -o /dev/null -w "tag $tag http=%{http_code}\n"
+          done
 
       - name: Upload artifact
         if: steps.build.outcome == 'success'
