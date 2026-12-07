@@ -1,0 +1,150 @@
+name: Build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos, SDK, ldid
+        run: |
+          brew install dpkg || true
+          brew install ldid || true
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          cp -R /tmp/sdks/iPhoneOS*.sdk "$HOME/theos/sdks/" 2>/dev/null || true
+          for v in 8.4 9.3 10.3 11.2 12.4; do rm -rf "$HOME/theos/sdks/iPhoneOS$v.sdk"; done
+          echo "=== sdks left ==="; ls "$HOME/theos/sdks" || true
+          echo "ldid: $(which ldid || echo none)"
+          echo "dpkg-deb: $(which dpkg-deb || echo none)"
+
+      - name: Generate prefs icon
+        run: |
+          mkdir -p prefs/Resources
+          python3 - <<'PY'
+          import zlib, struct
+          def make(size, path):
+              S = size
+              def rgba(x, y):
+                  cx, cy = S/2.0, S/2.0
+                  r = S*0.22
+                  if (x-cx)**2 + (y-cy)**2 > r*r: return (0,0,0,0)
+                  return (int(20+40*y/S), int(120+60*y/S), 255, 255)
+              img = [[rgba(x,y) for x in range(S)] for y in range(S)]
+              raw = b''
+              for y in range(S):
+                  raw += b'\x00'
+                  for x in range(S): raw += bytes(img[y][x])
+              def chunk(t,d):
+                  return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+              png = b'\x89PNG\r\n\x1a\n'
+              png += chunk(b'IHDR', struct.pack('>IIBBBBB', S,S,8,6,0,0,0))
+              png += chunk(b'IDAT', zlib.compress(raw,9))
+              png += chunk(b'IEND', b'')
+              open(path,'wb').write(png)
+          make(29,'prefs/Resources/icon.png')
+          make(58,'prefs/Resources/icon@2x.png')
+          make(87,'prefs/Resources/icon@3x.png')
+          PY
+          ls -la prefs/Resources/
+
+      - name: Build (rootless, arm64 + arm64e)
+        id: build
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          SDKVER=""
+          for v in 16.5 16.4 15.6 15.5 14.5 13.7; do
+            if [ -d "$HOME/theos/sdks/iPhoneOS$v.sdk" ]; then SDKVER="$v"; break; fi
+          done
+          echo "SDK detected: [$SDKVER]"
+          test -n "$SDKVER"
+          make package FINALPACKAGE=1 \
+            THEOS="$HOME/theos" \
+            THEOS_PACKAGE_SCHEME=rootless \
+            ARCHS="arm64 arm64e" \
+            TARGET="iphone:clang:${SDKVER}:15.0" 2>&1 | tee /tmp/build.log
+          echo "make exit code: ${PIPESTATUS[0]}"
+
+      - name: Publish build log
+        if: always()
+        run: |
+          mkdir -p out
+          if [ -f /tmp/build.log ]; then
+            head -120 /tmp/build.log > out/build_head.txt
+            tail -160 /tmp/build.log > out/build_tail.txt
+          else
+            echo "no build log" > out/build_head.txt
+          fi
+          wc -l out/*.txt
+
+      - name: Upload log to release
+        if: always()
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: debug
+          name: debug logs
+          files: out/*.txt
+          fail_on_unmatched_files: false
+
+      - name: Convert to roothide layout
+        if: steps.build.outcome == 'success'
+        run: |
+          set -e
+          cd packages
+          RL=$(ls *_iphoneos-arm64.deb | head -1)
+          echo "rootless: $RL"
+          rm -rf /tmp/rl /tmp/rh
+          dpkg-deb -R "$RL" /tmp/rl
+          mkdir -p /tmp/rh
+          cp -R /tmp/rl/DEBIAN /tmp/rh/
+          cp -R /tmp/rl/var/jb/. /tmp/rh/
+          VER=$(grep '^Version:' /tmp/rh/DEBIAN/control | awk '{print $2}')
+          sed -i '' 's/^Architecture: .*/Architecture: iphoneos-arm64e/' /tmp/rh/DEBIAN/control
+          sed -i '' "s/^Version: .*/Version: ${VER}-roothide/" /tmp/rh/DEBIAN/control
+          dpkg-deb -b /tmp/rh "com.jdev.taptounlock_${VER}-roothide_iphoneos-arm64e.deb"
+          dpkg-deb -c "com.jdev.taptounlock_${VER}-roothide_iphoneos-arm64e.deb"
+          ls -la
+
+      - name: Remove old release assets
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(grep '^Version:' control | awk '{print $2}')
+          echo "current version: $VER"
+          gh release view latest --json assets -q '.assets[].name' 2>/dev/null | while read -r name; do
+            case "$name" in
+              "com.jdev.taptounlock_${VER}"*) echo "keep: $name" ;;
+              *) echo "delete: $name"; gh release delete-asset latest "$name" -y >/dev/null 2>&1 || true ;;
+            esac
+          done
+          gh release view latest --json assets -q '.assets[].name' 2>/dev/null || true
+
+      - name: Upload artifact
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: debs
+          path: packages/*.deb
+
+      - name: Publish release
+        if: steps.build.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest build
+          files: |
+            packages/*.deb
+          fail_on_unmatched_files: false
